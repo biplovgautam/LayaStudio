@@ -84,7 +84,7 @@ The polling figures are for repeated polls, which is what the page does every se
 
 | Before: opening the studio's address | After: opening it without the key |
 |---|---|
-| ![The studio's home page, open to anyone who reached the port](review/before-open-address.png) | ![The locked page asking for the start link](review/after-without-key.png) |
+| ![The studio's Datasets page, open to anyone who reached the port](review/before-open-address.png) | ![The locked page asking for the start link](review/after-without-key.png) |
 
 Opened from the start link, the studio looks exactly as it did before.
 
