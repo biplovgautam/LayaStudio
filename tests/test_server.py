@@ -12,9 +12,13 @@ from test_engine import QUESTIONS, checkpoint, make_rows  # noqa: F401 - pytest 
 from layastudio import engine, server
 from layastudio.bootstrap import Bootstrap
 
+KEY = "test-key-0123456789abcdef"
+AUTH = {"Authorization": f"Bearer {KEY}"}
+
 
 @pytest.fixture
 def studio(tmp_path):
+    server.Handler.token = KEY
     srv = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
     # Run setup inline, without touching the network: no download, no example datasets.
     setup = Bootstrap(tmp_path / "ws", download=False, fetch_examples=False)
@@ -28,11 +32,12 @@ def studio(tmp_path):
 
 
 def call(base, path, body=None, method=None, headers=None):
+    """A request with the studio's key, as the page makes it; pass headers to override."""
     data = json.dumps(body).encode() if body is not None else None
     request = urllib.request.Request(base + path, data=data, method=method)
     if body is not None:
         request.add_header("Content-Type", "application/json")
-    for key, value in (headers or {}).items():
+    for key, value in {**AUTH, **(headers or {})}.items():
         request.add_header(key, value)
     try:
         with urllib.request.urlopen(request, timeout=30) as response:
@@ -43,7 +48,7 @@ def call(base, path, body=None, method=None, headers=None):
 
 def test_page_and_state(studio):
     base, _ = studio
-    with urllib.request.urlopen(base + "/") as response:
+    with urllib.request.urlopen(urllib.request.Request(base + "/", headers=AUTH)) as response:
         page = response.read().decode()
         assert "System One Studio" in page
         assert "default-src 'self'" in response.headers["Content-Security-Policy"]
@@ -52,6 +57,10 @@ def test_page_and_state(studio):
     external = [u for pair in loads for u in pair if u.startswith(("http://", "https://", "//"))]
     assert external == [], external
     assert "@import" not in page and "fonts.googleapis" not in page
+    for name, asset in server.ASSETS.items():  # nor from the page's own files
+        text = asset.decode()
+        assert "@import" not in text and "fonts.googleapis" not in text, name
+        assert not re.search(r"url\(\s*['\"]?(?:https?:)?//", text), name
     status, state = call(base, "/api/state")
     assert status == 200 and state["datasets"] == []
     assert len([m for m in state["models"] if not m.get("demo")]) == len(engine.BASE_MODELS)
@@ -70,7 +79,7 @@ def test_rejects_cross_site_and_foreign_hosts(studio):
         headers={"Origin": "https://evil.example"},
     )
     assert status == 403
-    request = urllib.request.Request(base + "/api/jobs", data=b"{}", method="POST")
+    request = urllib.request.Request(base + "/api/jobs", data=b"{}", method="POST", headers=AUTH)
     request.add_header("Content-Type", "text/plain")
     with pytest.raises(urllib.error.HTTPError) as error:
         urllib.request.urlopen(request)

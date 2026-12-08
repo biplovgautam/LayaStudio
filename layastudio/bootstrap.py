@@ -171,7 +171,7 @@ def repo_size(repo_id):
     """Total download size of a checkpoint, for an honest progress bar."""
     from huggingface_hub import HfApi
 
-    info = HfApi().model_info(repo_id, files_metadata=True)
+    info = HfApi().model_info(repo_id, revision=engine.hub_revision(repo_id), files_metadata=True)
     wanted = ("model.safetensors", "rl_agent_config.json")
     return sum(
         f.size or 0
@@ -349,7 +349,11 @@ class Bootstrap:
             from huggingface_hub import snapshot_download
 
             try:
-                snapshot_download(self.model, allow_patterns=list(engine.CHECKPOINT_FILES))
+                snapshot_download(
+                    self.model,
+                    revision=engine.hub_revision(self.model),
+                    allow_patterns=list(engine.CHECKPOINT_FILES),
+                )
             except Exception as error:  # noqa: BLE001
                 result["error"] = error
             finally:
@@ -390,7 +394,11 @@ class Bootstrap:
                 from huggingface_hub import snapshot_download
 
                 self.set("demos", "running", f"Downloading {repo}")
-                snapshot_download(repo, allow_patterns=list(engine.CHECKPOINT_FILES))
+                snapshot_download(
+                    repo,
+                    revision=engine.hub_revision(repo),
+                    allow_patterns=list(engine.CHECKPOINT_FILES),
+                )
                 ready.append(repo)
             except Exception as error:  # noqa: BLE001 - not published yet, or offline
                 missing.append(f"{repo} ({type(error).__name__})")

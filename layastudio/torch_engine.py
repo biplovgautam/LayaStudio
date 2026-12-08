@@ -1,19 +1,18 @@
 """Laya fine-tuning on PyTorch: the same training as the MLX engine, on any hardware.
 
-A line-for-line port of engine.fit for machines without MLX — NVIDIA (CUDA), AMD (ROCm,
-or DirectML on Windows), Intel (XPU), a Mac through Metal (MPS) when asked for, or the
-CPU. Same LoRA placement, same losses (proper scoring rule, RLCD, cross-entropy), same
-schedule, early stopping, calibration and checkpoint format, so a run trained here loads
-in laya-mlx and a run trained on a Mac loads here.
+For machines without MLX: NVIDIA (CUDA), AMD (ROCm, or DirectML on Windows), Intel
+(XPU), a Mac through Metal (MPS) when asked for, or the CPU. Same LoRA placement, same
+losses (proper scoring rule, RLCD, cross-entropy), same schedule, early stopping,
+calibration and checkpoint format, so a run trained here loads in laya-mlx and a run
+trained on a Mac loads here.
 
-Datasets, tokenization, calibration and metrics are shared with engine.py; only the
-tensor code differs.
+The training loop itself is trainer.fine_tune(), shared with the MLX backend; this module
+supplies TorchBackend - the model, its loss and logits, the optimizer and the checkpoint -
+the parts whose tensor code differs.
 """
 
 import math
-import random
 import shutil
-import time
 from pathlib import Path
 
 from . import runtime
@@ -22,27 +21,9 @@ try:  # not on Windows
     import resource
 except ImportError:  # pragma: no cover
     resource = None
-from .engine import (
-    ENCODER_LINEARS,
-    QTYPES,
-    WORKSPACE,
-    calibrate,
-    calibrated_ece,
-    check_id,
-    class_weights,
-    encode_items,
-    load_dataset,
-    lora_scale,
-    lora_variants,
-    make_batches,
-    nll_at,
-    now,
-    read_json,
-    resolve_model_ref,
-    safetensors_header,
-    upstream_name,
-    write_json,
-)
+from .core import QTYPES, WORKSPACE, read_json, safetensors_header, upstream_name, write_json
+from .lora import ENCODER_LINEARS, lora_scale
+from .trainer import fine_tune
 
 
 def lora_linear():
@@ -406,205 +387,115 @@ def schedule_factor(warm, updates):
     return factor
 
 
-def fit(spec, hp, emit, workspace=WORKSPACE):
-    """Train, pick the best epoch, calibrate and save. Returns a training summary."""
-    import torch
+class TorchBackend:
+    """The PyTorch side of trainer.fine_tune(): the operations whose code differs by framework."""
 
-    from .laya_mlx_free import laya_mlx_module
+    tool = "layastudio (pytorch)"
 
-    Tokenizer = laya_mlx_module("tokenizer").Tokenizer
+    def __init__(self):
+        self.device = runtime.torch_device()
+        label = runtime.device_label(self.device)
+        self.where = f" on {label}"
+        self.labels = {"backend": "torch", "device": label}
 
-    device = runtime.torch_device()
-    run_dir = workspace / "runs" / check_id(spec["run_id"])
-    questions, rows, meta = load_dataset(spec["dataset"], workspace)
-    base_dir = resolve_model_ref(spec["base_model"], workspace)
-    cfg = read_json(base_dir / "rl_agent_config.json")
-    tok = Tokenizer(base_dir / "tokenizer")
-    random.seed(hp["seed"])
-    torch.manual_seed(hp["seed"])
-    rng = random.Random(hp["seed"])
+    def seed(self, seed):
+        import torch
 
-    emit(
-        "phase",
-        phase="prepare",
-        message=f"Tokenizing and building the model on {runtime.device_label(device)}",
-    )
-    train_rows = [r for r in rows if r["split"] == "train"]
-    val_rows = [r for r in rows if r["split"] == "val"]
-    weights = class_weights(train_rows, questions) if hp["class_weighting"] == "balanced" else None
-    val_items, _ = encode_items(tok, cfg, val_rows, questions)
-    probe, skipped = encode_items(tok, cfg, train_rows, questions)
-    if not probe:
-        raise ValueError("No training decisions fit the model's token budget")
-    model, cfg = load_training_model(base_dir, hp, device)
-    trainable_params = [p for p in model.parameters() if p.requires_grad]
-    trainable = sum(p.numel() for p in trainable_params)
-    total = sum(p.numel() for p in model.parameters())
-    longest = max(len(it["ids"]) for it in probe)
-    checkpoint = hp["grad_checkpoint"] == "on" or (
-        hp["grad_checkpoint"] == "auto"
-        and hp["method"] != "head"
-        and hp["batch_size"] * longest > 2048
-    )
-    if checkpoint and hasattr(model.encoder, "gradient_checkpointing_enable"):
-        model.encoder.gradient_checkpointing_enable(
-            gradient_checkpointing_kwargs={"use_reentrant": False}
+        torch.manual_seed(seed)
+
+    def load(self, base_dir, hp):
+        self.model, cfg = load_training_model(base_dir, hp, self.device)
+        self.trainable_params = [p for p in self.model.parameters() if p.requires_grad]
+        return cfg
+
+    def parameter_counts(self):
+        trainable = sum(p.numel() for p in self.trainable_params)
+        total = sum(p.numel() for p in self.model.parameters())
+        return trainable, total
+
+    def prepare(self, hp, updates, checkpoint):
+        import torch
+
+        if checkpoint and hasattr(self.model.encoder, "gradient_checkpointing_enable"):
+            self.model.encoder.gradient_checkpointing_enable(
+                gradient_checkpointing_kwargs={"use_reentrant": False}
+            )
+        ratio = float(hp.get("loraplus_ratio") or 1.0) if hp["method"] == "lora" else 1.0
+        named = [(n, p) for n, p in self.model.named_parameters() if p.requires_grad]
+
+        def is_b(name):
+            return ratio != 1.0 and name.startswith("encoder.") and name.endswith("lora_b")
+
+        lora_b = [p for n, p in named if is_b(n)]
+        encoder_params = [p for n, p in named if n.startswith("encoder.") and not is_b(n)]
+        head_params = [p for n, p in named if not n.startswith("encoder.")]
+        groups = [{"params": head_params, "lr": hp["head_lr"]}]
+        if encoder_params:
+            groups.insert(0, {"params": encoder_params, "lr": hp["lr"]})
+        if lora_b:
+            # LoRA+: the B matrices train at `ratio` times the adapter learning rate.
+            groups.insert(0, {"params": lora_b, "lr": hp["lr"] * ratio})
+        self.optimizer = mlx_adamw()(groups, lr=hp["head_lr"], weight_decay=hp["weight_decay"])
+        warm = max(1, int(hp["warmup"] * updates))
+        self.scheduler = torch.optim.lr_scheduler.LambdaLR(
+            self.optimizer, schedule_factor(warm, updates)
         )
-    per_epoch = math.ceil(len(probe) / hp["batch_size"])
-    updates = math.ceil(per_epoch / hp["grad_accum"]) * hp["epochs"]
-    emit(
-        "info",
-        trainable_params=trainable,
-        total_params=total,
-        train_decisions=len(probe),
-        val_decisions=len(val_items),
-        skipped_decisions=skipped,
-        longest_tokens=longest,
-        gradient_checkpointing=checkpoint,
-        updates=updates,
-        hyperparameters=hp,
-        backend="torch",
-        device=runtime.device_label(device),
-    )
 
-    ratio = float(hp.get("loraplus_ratio") or 1.0) if hp["method"] == "lora" else 1.0
-    named = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
+    def train_mode(self):
+        import torch
 
-    def is_b(name):
-        return ratio != 1.0 and name.startswith("encoder.") and name.endswith("lora_b")
+        self.model.train()
+        reset_peak(torch, self.device)
 
-    lora_b = [p for n, p in named if is_b(n)]
-    encoder_params = [p for n, p in named if n.startswith("encoder.") and not is_b(n)]
-    head_params = [p for n, p in named if not n.startswith("encoder.")]
-    groups = [{"params": head_params, "lr": hp["head_lr"]}]
-    if encoder_params:
-        groups.insert(0, {"params": encoder_params, "lr": hp["lr"]})
-    if lora_b:
-        # LoRA+: the B matrices train at `ratio` times the adapter learning rate.
-        groups.insert(0, {"params": lora_b, "lr": hp["lr"] * ratio})
-    optimizer = mlx_adamw()(groups, lr=hp["head_lr"], weight_decay=hp["weight_decay"])
-    warm = max(1, int(hp["warmup"] * updates))
-    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, schedule_factor(warm, updates))
+    def begin_epoch(self):
+        self.optimizer.zero_grad(set_to_none=True)
 
-    def val_metrics():
-        triples = evaluate_logits(model, val_items, tok.pad_token_id, device)
-        loss = nll_at(triples, 1.0) if triples else float("nan")
-        hits = sum(int(z.argmax()) == int(t.argmax()) for _, z, t in triples)
-        return loss, hits / max(1, len(triples))
+    def accumulate(self, items, pad_id, hp, sigma):
+        batch = collate(items, pad_id, self.device)
+        loss, ce = batch_loss(self.model, batch, hp, sigma, training=True)
+        loss.backward()
+        return loss.item(), ce.item()
 
-    def trainable_state():
+    def update(self, count, max_norm):
+        import torch
+
+        for parameter in self.trainable_params:
+            if parameter.grad is not None:
+                parameter.grad /= count
+        norm = torch.nn.utils.clip_grad_norm_(self.trainable_params, max_norm)
+        self.optimizer.step()
+        self.scheduler.step()
+        self.optimizer.zero_grad(set_to_none=True)
+        return float(norm)
+
+    def logits(self, items, pad_id):
+        return evaluate_logits(self.model, items, pad_id, self.device)
+
+    def snapshot(self):
         return {
             n: p.detach().to("cpu", copy=True)
-            for n, p in model.named_parameters()
+            for n, p in self.model.named_parameters()
             if p.requires_grad
         }
 
-    emit("phase", phase="train", message=f"Training {hp['epochs']} epochs, {updates} updates")
-    model.train()
-    reset_peak(torch, device)
-    loss0, acc0 = val_metrics()
-    emit("epoch", epoch=0, val_loss=loss0, val_accuracy=acc0)
-    best = {"loss": loss0, "epoch": 0, "params": trainable_state()}
-    step, started, seen, stale, history = 0, time.perf_counter(), 0, 0, []
-    for epoch in range(1, hp["epochs"] + 1):
-        sigma = 0.4 + (0.1 - 0.4) * ((epoch - 1) / max(1, hp["epochs"] - 1))
-        items, _ = encode_items(
-            tok, cfg, train_rows, questions, rng, hp["shuffle_options"], weights
-        )
-        batches = make_batches(items, hp["batch_size"], rng)
-        count, running = 0, []
-        optimizer.zero_grad(set_to_none=True)
-        for i, indices in enumerate(batches):
-            batch = collate([items[j] for j in indices], tok.pad_token_id, device)
-            loss, ce = batch_loss(model, batch, hp, sigma, training=True)
-            loss.backward()
-            count += 1
-            running += [loss.item(), ce.item()]
-            seen += len(indices)
-            if count == hp["grad_accum"] or i == len(batches) - 1:
-                for parameter in trainable_params:
-                    if parameter.grad is not None:
-                        parameter.grad /= count
-                norm = torch.nn.utils.clip_grad_norm_(trainable_params, hp["max_grad_norm"])
-                optimizer.step()
-                scheduler.step()
-                optimizer.zero_grad(set_to_none=True)
-                step += 1
-                elapsed = time.perf_counter() - started
-                emit(
-                    "step",
-                    step=step,
-                    updates=updates,
-                    epoch=epoch,
-                    loss=sum(running[::2]) / count,
-                    ce=sum(running[1::2]) / count,
-                    grad_norm=float(norm),
-                    decisions_per_s=round(seen / elapsed, 2),
-                    eta_s=round((updates - step) * elapsed / step),
-                    peak_gb=round(peak_memory_gb(torch, device), 2),
-                )
-                count, running = 0, []
-        val_loss, val_acc = val_metrics()
-        improved = val_loss < best["loss"] - 1e-4
-        if improved:
-            best, stale = {"loss": val_loss, "epoch": epoch, "params": trainable_state()}, 0
-        else:
-            stale += 1
-        history.append({"epoch": epoch, "val_loss": val_loss, "val_accuracy": val_acc})
-        emit("epoch", epoch=epoch, val_loss=val_loss, val_accuracy=val_acc, best=improved)
-        if hp["patience"] and stale >= hp["patience"]:
-            emit("log", message=f"Early stop: validation loss has not improved for {stale} epochs")
-            break
-    with torch.no_grad():
-        parameters = dict(model.named_parameters())
-        for name, value in best["params"].items():
-            parameters[name].copy_(value.to(parameters[name].device))
-    emit("log", message=f"Kept epoch {best['epoch']} (validation loss {best['loss']:.4f})")
-    seconds = time.perf_counter() - started
+    def restore(self, params):
+        import torch
 
-    emit("phase", phase="calibrate", message="Fitting temperatures on validation logits")
-    triples = evaluate_logits(model, val_items, tok.pad_token_id, device)
-    temperature, by_options, fitted = calibrate(triples, cfg)
-    calibration = {
-        "ece_uncalibrated": calibrated_ece(triples, [1.0, 1.0, 1.0], {}),
-        "ece_calibrated": calibrated_ece(triples, temperature, by_options),
-        "temperature": temperature,
-        "temperature_by_options": by_options,
-        "fitted_types": fitted,
-    }
-    emit("calibration", **calibration)
+        with torch.no_grad():
+            parameters = dict(self.model.named_parameters())
+            for name, value in params.items():
+                parameters[name].copy_(value.to(parameters[name].device))
 
-    emit("phase", phase="save", message="Merging adapters and writing the checkpoint")
-    summary = {
-        "run_id": spec["run_id"],
-        "base_model": spec["base_model"],
-        "base_model_dir": str(base_dir),
-        "dataset": spec["dataset"],
-        "dataset_sha256": meta.get("sha256"),
-        "hyperparameters": hp,
-        "trainable_params": trainable,
-        "total_params": total,
-        "train_decisions": len(probe),
-        "val_decisions": len(val_items),
-        "updates": step,
-        "best_epoch": best["epoch"],
-        "best_val_loss": best["loss"],
-        "history": history,
-        "train_seconds": round(seconds, 1),
-        "peak_memory_gb": round(peak_memory_gb(torch, device), 2),
-        "gradient_checkpointing": checkpoint,
-        "calibration": calibration,
-        "backend": "torch",
-        "device": runtime.device_label(device),
-        "created": now(),
-    }
-    new_cfg = {**cfg, "temperature": temperature, "temperature_by_options": by_options}
-    new_cfg["fine_tuned"] = {
-        key: summary[key] for key in ("base_model", "dataset_sha256", "best_epoch", "created")
-    } | {"method": hp["method"], "objective": hp["objective"], "tool": "layastudio (pytorch)"}
-    if lora_variants(hp):
-        new_cfg["fine_tuned"]["lora_variants"] = lora_variants(hp)
-    model.eval()
-    save_checkpoint(model, base_dir, run_dir / "model", new_cfg, questions, summary)
-    write_json(run_dir / "training.json", summary)
-    return summary
+    def peak_gb(self):
+        import torch
+
+        return peak_memory_gb(torch, self.device)
+
+    def save(self, base_dir, out_dir, cfg, questions, provenance):
+        self.model.eval()
+        save_checkpoint(self.model, base_dir, out_dir, cfg, questions, provenance)
+
+
+def fit(spec, hp, emit, workspace=WORKSPACE):
+    """Fine-tune on PyTorch: trainer.fine_tune() with the PyTorch backend. Returns the summary."""
+    return fine_tune(spec, hp, emit, workspace, TorchBackend())
