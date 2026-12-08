@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Tests use a tiny random model and never download one; keep the Hub quiet anyway.
+  HF_HUB_DISABLE_TELEMETRY: "1"
+  HF_HUB_OFFLINE: "1"
+  # The PyTorch tests compare against MLX on the same numbers: pin them to the CPU so a
+  # runner's MPS (or its absence) never changes the result.
+  LAYASTUDIO_DEVICE: cpu
+
+jobs:
+  lint:
+    name: Lint and build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.12"
+          enable-cache: true
+      - name: Install (locked)
+        run: uv sync --locked --extra dev
+      - name: Ruff
+        run: uv run ruff check .
+      - name: Build the wheel and sdist
+        run: uv build
+
+  test-macos:
+    # The full suite: MLX training, the server end to end, NoulXP gating and the
+    # MLX <-> PyTorch parity tests. MLX needs Apple silicon, which macos-latest runners are.
+    name: Tests (macOS arm64, Python ${{ matrix.python }})
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: ${{ matrix.python }}
+          enable-cache: true
+      - name: Install (locked, with the PyTorch backend)
+        run: uv sync --locked --extra dev --extra torch
+      - name: Pytest
+        run: uv run pytest -q -rs
+
+  test-linux:
+    # Linux has no MLX. These tests prove the studio still imports and works there;
+    # the files below import MLX at module level, directly or through test_engine.
+    name: Tests without MLX (Linux, Python ${{ matrix.python }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: ${{ matrix.python }}
+          enable-cache: true
+      - name: Install (locked)
+        run: uv sync --locked --extra dev
+      - name: Pytest (MLX-free tests)
+        run: >
+          uv run pytest -q -rs
+          --ignore=tests/test_engine.py
+          --ignore=tests/test_server.py
+          --ignore=tests/test_noulxp.py
+          --ignore=tests/test_torch_engine.py

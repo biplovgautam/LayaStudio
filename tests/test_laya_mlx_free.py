@@ -26,7 +26,10 @@ def test_laya_mlx_itself_cannot_be_imported_without_mlx():
 
 def test_the_studio_imports_without_mlx():
     out = run(
-        "import layastudio.engine, layastudio.export, layastudio.snake, layastudio.server; print('ok')"
+        "import layastudio.engine, layastudio.export, layastudio.snake, layastudio.server, "
+        "layastudio.core, layastudio.questions, layastudio.stats, layastudio.data, "
+        "layastudio.lora, layastudio.mlx_engine, layastudio.evaluation, layastudio.trainer, "
+        "layastudio.jobs, layastudio.torch_engine; print('ok')"
     )
     assert out.returncode == 0, out.stderr
     assert out.stdout.strip() == "ok"

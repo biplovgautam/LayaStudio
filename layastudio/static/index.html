@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>System One Studio</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%235a58ca'/%3E%3Ctext x='32' y='43' text-anchor='middle' font-family='Helvetica,Arial' font-size='30' font-weight='700' letter-spacing='-1' fill='%23ffffff'%3Els%3C/text%3E%3C/svg%3E">
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<div class="shell">
+  <aside class="side" id="side"><div class="side-in">
+    <div class="side-top">
+      <a class="brand" href="#/home" aria-label="System One Studio home"><span class="brand-mark" aria-hidden="true">s1</span><span class="brand-word">system one <b>studio</b></span></a>
+      <span id="jobchip"></span>
+      <button class="menu-toggle" id="menutoggle" type="button" aria-expanded="false" aria-controls="sidenav">Menu</button>
+    </div>
+    <nav class="side-nav" id="sidenav" aria-label="Studio"></nav>
+  </div></aside>
+  <div class="mainwrap"><div id="setup" hidden></div><main id="main" tabindex="-1"></main></div>
+</div>
+<div class="modal" id="signin" hidden role="dialog" aria-modal="true" aria-labelledby="signin-title">
+  <div class="modal-card">
+    <h2 id="signin-title">Sign in to System One Models</h2>
+    <p class="muted" id="signin-lede">Publishing puts a model on systemonemodels.tech under your name. Sign in once; the
+      <code>systemone</code> command in your terminal is signed in too.</p>
+    <div id="signin-body"></div>
+    <div class="modal-actions">
+      <button class="btn" id="signin-cancel" type="button">Cancel</button>
+      <button class="btn primary" id="signin-go" type="button">Get a sign-in code</button>
+    </div>
+  </div>
+</div>
+<div class="modal" id="publish" hidden role="dialog" aria-modal="true" aria-labelledby="publish-title">
+  <div class="modal-card">
+    <h2 id="publish-title">Publish to System One Models</h2>
+    <p class="muted" id="publish-lede"></p>
+    <label for="publish-repo">Repository, as namespace/name</label>
+    <input id="publish-repo" type="text" autocomplete="off" spellcheck="false">
+    <label class="check" style="margin-top:14px"><input type="checkbox" id="publish-noulxp" checked> Include a NoulXP package</label>
+    <div id="publish-noulxp-note" style="margin-top:8px"></div>
+    <div class="modal-actions">
+      <button class="btn" id="publish-cancel" type="button">Cancel</button>
+      <button class="btn primary" id="publish-go" type="button">Publish</button>
+    </div>
+  </div>
+</div>
+<script src="/static/app.js"></script>
+</body>
+</html>

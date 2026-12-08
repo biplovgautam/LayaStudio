@@ -212,6 +212,9 @@ def test_end_to_end_training_writes_portable_checkpoint(checkpoint, tmp_path):
     assert cfg["fine_tuned"]["method"] == "lora"
     assert all(0.5 <= t <= 5.0 for t in cfg["temperature"])
     assert json.loads((out / "questions.json").read_text()) == QUESTIONS
+    provenance = json.loads((out / "laya_finetune.json").read_text())
+    assert "base_revision" in provenance  # None here: a local folder, not a hub snapshot
+    assert provenance["base_revision"] is None
     result = laya_mlx.load(str(out)).predict("red", QUESTIONS)
     assert all(math.isfinite(a.get("confidence", 0)) for a in result["answers"].values())
     comparison = json.loads((workspace / "runs/tiny-run/comparison.json").read_text())

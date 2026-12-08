@@ -98,7 +98,7 @@ pip install -e .
 layastudio
 ```
 
-Useful flags: `--port 8800`, `--workspace ~/laya-work`, `--no-download` (never fetch a model), `--no-examples`, `--no-browser`.
+Useful flags: `--port 8800`, `--workspace ~/laya-work`, `--no-download` (never fetch a model), `--no-examples`, `--no-browser` (then open the start link the terminal prints: it carries the studio's key).
 
 ### What the first start does
 
@@ -107,7 +107,7 @@ Useful flags: `--port 8800`, `--workspace ~/laya-work`, `--no-download` (never f
 | **Checking this Mac** | Chip, cores, memory, macOS — and the batch size and recipe that suit them |
 | **Loading the MLX runtime** | `laya-mlx` and MLX versions, and how much memory the GPU may use |
 | **Preparing the workspace** | Creates `workspace/`, counts what is already there, checks free disk space |
-| **Getting a base model** | Downloads `aac6fef/laya-mlx` (English, 421M) into the Hugging Face cache, with a progress bar |
+| **Getting a base model** | Downloads `aac6fef/laya-mlx` (English, 421M) into the Hugging Face cache, with a progress bar, at the exact commit the studio was tested with |
 | **Fetching a ready-made fine-tune** | Downloads the published Snake model so the arena works immediately |
 | **Fetching example datasets** | Pulls the public examples from their source URLs — nothing is stored in git |
 
@@ -167,7 +167,7 @@ one built and checked first, and nothing goes up if it fails; `--skip-noulxp` (o
 The card carries the before/after table, the significance test, the calibration
 temperatures, the hyperparameters and the dataset hash from that run, so what the Hub
 claims is what the studio measured. Add the repository to `LAYASTUDIO_DEMO_MODELS` (or
-`DEMO_MODELS` in `layastudio/engine.py`) and it will be fetched at startup like the one
+`DEMO_MODELS` in `layastudio/core.py`) and it will be fetched at startup like the one
 above.
 
 ## Five-minute tour
@@ -358,7 +358,7 @@ I was charged twice this month… [SEP]
 | **Head only** | Decision head, scorer, type embedding | Quick sanity check |
 | **Full top layers** | Top 4 encoder layers unfrozen, lower LR | Large datasets where LoRA plateaus |
 
-Advanced settings cover epochs, batch size, gradient accumulation, learning rates, LoRA rank/alpha, the LoRA variants (DoRA, rsLoRA, LoRA+ ratio), objective, class weighting, precision, option shuffling, patience and seed. Defaults are in `HYPERPARAMETERS` in [`layastudio/engine.py`](layastudio/engine.py), and the studio adapts batch size to the memory it finds.
+Advanced settings cover epochs, batch size, gradient accumulation, learning rates, LoRA rank/alpha, the LoRA variants (DoRA, rsLoRA, LoRA+ ratio), objective, class weighting, precision, option shuffling, patience and seed. Defaults are in `HYPERPARAMETERS` in [`layastudio/core.py`](layastudio/core.py), and the studio adapts batch size to the memory it finds.
 
 ## Performance and memory
 
@@ -382,7 +382,7 @@ workspace/runs/<run>/model/
 ├── rl_agent_config.json   refit temperatures + fine-tuning provenance
 ├── encoder/config.json    tokenizer/
 ├── questions.json         the questions this model was trained for
-└── laya_finetune.json     base model, dataset hash, hyperparameters, metrics
+└── laya_finetune.json     base model and its commit, dataset hash, hyperparameters, metrics
 ```
 
 ```python
@@ -412,9 +412,10 @@ python -m layastudio.export run:<id> --target noulxp    # or Export → NoulXP p
 ```
 
 `noulxp export laya` writes the package from the checkpoint, the `laya` package records the
-fine-tune's own answers (float32, CPU) to NoulXP's 52 requests and up to 100 rows of the run's
-test split, which are published with the package, and `noulxp check` has to reproduce every
-one on the CPU. The package is kept with the run as `runs/<id>/noulxp/` and published with it.
+fine-tune's own answers (float32, CPU) to NoulXP's 52 requests, and `noulxp check` has to
+reproduce every one on the CPU. None of your dataset goes into the package unless you ask:
+`--test-rows N` adds N rows of the run's test split to its conformance file, and **those rows
+are published with the package**, so keep it at the default of 0 for a private dataset. The package is kept with the run as `runs/<id>/noulxp/` and published with it.
 [docs/noulxp.md](docs/noulxp.md) has the details and where every other family stands.
 
 **Core ML**, for the Apple Neural Engine:
@@ -469,30 +470,49 @@ upstream `laya` on CPU gave **40/40 identical answers** against this MLX runtime
 ## Privacy and security
 
 - Binds to `127.0.0.1` only, rejects other host names (DNS rebinding) and cross-origin requests, and accepts JSON bodies only, so a web page cannot drive it.
-- The UI loads no external scripts, fonts or analytics — a strict Content-Security-Policy enforces it.
-- Training and evaluation run with `HF_HUB_OFFLINE=1`. The only network actions are model downloads and the public example datasets.
+- Needs a key, new at every start, so other programs and other users on the same machine cannot drive it either. The browser gets the key from the start link the studio opens and prints (`http://127.0.0.1:8765/?token=…`) and keeps it as an `HttpOnly`, `SameSite=Strict` cookie; restarting the studio retires the old key. Scripts can send `Authorization: Bearer <key>`, and `LAYASTUDIO_TOKEN` sets the key yourself (16–128 characters from `A-Z a-z 0-9 _ -`). If you close the tab, open the start link from the terminal again.
+- The UI loads no external scripts, fonts or analytics — a strict Content-Security-Policy enforces it, and runs only the studio's own script file (no inline scripts).
+- Base models and the demo fine-tune are pinned to the Hugging Face commit they were tested at (`PINNED_REVISIONS` in [`layastudio/core.py`](layastudio/core.py)), so a repository that changes upstream cannot change them silently; other repositories follow their main branch. Each run records the commit it trained from as `base_revision` in `laya_finetune.json`.
+- Training and evaluation run with `HF_HUB_OFFLINE=1`. The network is used for model downloads and the public example datasets, and, only when you ask for them, for signing in to systemonemodels.tech, searching or importing from its registry, and publishing a run.
 - Your datasets, runs and checkpoints live in `workspace/`, which git ignores.
 
 ## Project layout
 
 | Path | What it is |
 |---|---|
-| [`layastudio/server.py`](layastudio/server.py) | The app in one file: JSON API + web UI, standard library only, no build step |
-| [`layastudio/engine.py`](layastudio/engine.py) | MLX engine: data parsing, token analysis, LoRA training, calibration, evaluation, export |
+| [`layastudio/server.py`](layastudio/server.py) | The app's server: JSON API, jobs, the per-launch key; standard library only |
+| [`layastudio/static/`](layastudio/static/) | The web UI: `index.html`, `app.css`, `app.js`, served as they are (no build step) |
+| [`layastudio/engine.py`](layastudio/engine.py) | The engine's front door: gathers the modules below under one name, and runs jobs (`python -m layastudio.engine run <job>`) |
+| [`layastudio/core.py`](layastudio/core.py) | Workspace, known models and their pinned commits, default hyperparameters, JSON files, ids, model references |
+| [`layastudio/questions.py`](layastudio/questions.py) · [`data.py`](layastudio/data.py) | Question validation; dataset parsing, splits, the token budget check, encoding and batching |
+| [`layastudio/trainer.py`](layastudio/trainer.py) | The training loop, written once for both backends, and a run end to end (baseline, fine-tune, evaluate, compare) |
+| [`layastudio/mlx_engine.py`](layastudio/mlx_engine.py) | The MLX backend: Laya's model with LoRA, its loss and logits, the merged checkpoint |
+| [`layastudio/stats.py`](layastudio/stats.py) · [`evaluation.py`](layastudio/evaluation.py) | Calibration, metrics, Wilson intervals, McNemar; test-split scoring, the cached baseline, latency |
+| [`layastudio/lora.py`](layastudio/lora.py) · [`jobs.py`](layastudio/jobs.py) | LoRA settings both backends share; the child-process job runner |
 | [`layastudio/examples.py`](layastudio/examples.py) | Public example datasets, fetched from their URLs |
 | [`layastudio/snake.py`](layastudio/snake.py) | The Snake task: board rendering, planner teacher, dataset generation, unassisted benchmark |
 | [`layastudio/export.py`](layastudio/export.py) | ONNX and Core ML exports, each verified against the MLX runtime |
 | [`layastudio/noulxp_package.py`](layastudio/noulxp_package.py) | NoulXP packages: built, checked on the CPU, kept with the run, published with it |
 | [`layastudio/publish.py`](layastudio/publish.py) | Publishes a run to Hugging Face with a card built from its own numbers |
+| [`layastudio/publish_systemone.py`](layastudio/publish_systemone.py) | Publishes a run to systemonemodels.tech through the `systemone` CLI, with its NoulXP package |
 | [`layastudio/bootstrap.py`](layastudio/bootstrap.py) | The background first-run setup |
+| [`layastudio/runtime.py`](layastudio/runtime.py) | Picks the training stack: MLX on Apple silicon, PyTorch elsewhere (`$LAYASTUDIO_BACKEND`, `$LAYASTUDIO_DEVICE`) |
+| [`layastudio/torch_engine.py`](layastudio/torch_engine.py) | The PyTorch backend: the same recipe (it runs the same training loop) and checkpoint format as MLX |
+| [`layastudio/laya_mlx_free.py`](layastudio/laya_mlx_free.py) | Loads laya-mlx's plain-Python parts on machines without MLX |
+| [`layastudio/families.py`](layastudio/families.py) | Every System One model family, its licence, and whether this machine can tune it |
+| [`layastudio/account.py`](layastudio/account.py) | Optional sign-in to systemonemodels.tech, with the `systemone` CLI's own login |
 | `tests/` | Unit and end-to-end tests against a tiny random model |
 
 Jobs run as child processes of `layastudio.engine`, so a crash, a cancel or an out-of-memory error never takes the UI down, and GPU memory returns to the system when a job ends.
 
 ```bash
-uv run pytest -q          # 13 tests, no downloads, ~20 s
+uv run pytest -q          # no downloads: a tiny random model stands in for the real ones
 uv run ruff check .
 ```
+
+[CI](.github/workflows/ci.yml) runs the same on every push to `main` and every pull request: the
+full suite on Apple silicon (the latest macOS runner, Python 3.11 and 3.12, with the PyTorch backend so the
+MLX/PyTorch parity tests run), the tests that need no MLX on Linux, ruff, and a wheel build.
 
 ## FAQ
 
@@ -506,7 +526,7 @@ uv run ruff check .
 
 **Do I need the internet?** Only for the first model download and the optional example datasets.
 
-**Windows or Linux?** Not for training yet — MLX is Apple silicon only. The checkpoints you produce already run on Linux and NVIDIA through the upstream runtime, and training support there is on the roadmap.
+**Windows or Linux?** Yes. MLX is Apple silicon only, so everywhere else the studio trains with PyTorch (NVIDIA CUDA, AMD ROCm, Intel XPU or the CPU), with the same recipe and checkpoint format; `systemone run studio` installs the right PyTorch build, or by hand `uv sync --extra torch`. The measured results above are from a Mac; on other hardware, measure your own.
 
 ## Links
 
@@ -524,9 +544,9 @@ System One Studio is an independent project and is not affiliated with Convai In
 
 ## License
 
-**Apache-2.0 — free to use, including commercially.** Clone it, run it, fine-tune Laya on your own machine with your own data, ship the result in your product, or fork it. No fee, no key, no account, no telemetry.
+**Apache-2.0 — free to use, including commercially.** Clone it, run it, fine-tune Laya on your own machine with your own data, ship the result in your product, or fork it. No fee, no key, no telemetry, and no account needed to train: signing in to systemonemodels.tech is optional and only used to publish there.
 
-- **Your data stays yours.** System One Studio never uploads it; it has nowhere to upload it to.
+- **Your data stays yours.** System One Studio never uploads your dataset. Publishing a run, which happens only when you ask, uploads its checkpoint, the questions it was trained for and a card of its measured numbers; dataset rows go up only if you add test rows to its NoulXP package.
 - **Your fine-tuned checkpoints are yours.** They are written into your workspace; nothing in this project claims any right to them. The base weights they build on are Apache-2.0 from Convai Innovations, so the usual attribution applies when you redistribute a model.
 - **No warranty.** Apache-2.0 means as-is: measure before you ship, and the studio is built to help you do exactly that.
 
