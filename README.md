@@ -511,7 +511,7 @@ uv run ruff check .
 ```
 
 [CI](.github/workflows/ci.yml) runs the same on every push to `main` and every pull request: the
-full suite on Apple silicon (macOS 14, Python 3.11 and 3.12, with the PyTorch backend so the
+full suite on Apple silicon (the latest macOS runner, Python 3.11 and 3.12, with the PyTorch backend so the
 MLX/PyTorch parity tests run), the tests that need no MLX on Linux, ruff, and a wheel build.
 
 ## FAQ

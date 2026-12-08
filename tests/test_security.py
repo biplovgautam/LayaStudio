@@ -27,7 +27,12 @@ def studio(tmp_path):
     server.Handler.token = KEY
     srv = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
     setup = Bootstrap(tmp_path / "ws", download=False, fetch_examples=False)
-    setup.run()
+    try:
+        setup.run()
+    except SystemExit:
+        # No training stack on this machine (CI's Linux job installs none). The server runs
+        # setup in a background thread, where this only ends that thread; it still answers.
+        pass
     server.Handler.studio = server.Studio(tmp_path / "ws", setup)
     thread = threading.Thread(target=srv.serve_forever, daemon=True)
     thread.start()
